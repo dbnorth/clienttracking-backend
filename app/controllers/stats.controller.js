@@ -1,10 +1,110 @@
 import { QueryTypes } from "sequelize";
+import PDFDocument from "pdfkit";
 import db from "../models/index.js";
 import { getClientTenantScope } from "../authorization/tenantScope.js";
 
 const sequelize = db.sequelize;
 const Lookup = db.lookup;
+const Organization = db.organization;
 const Op = db.Sequelize.Op;
+
+const DEMOGRAPHIC_FIELDS = {
+  race: { column: "cl.raceId", type: "race", label: "Race" },
+  ethnicity: { column: "cl.ethnicityId", type: "ethnicity", label: "Ethnicity" },
+  gender: { column: "cl.genderId", type: "gender", label: "Gender" },
+  initial_situation: { column: "cl.initialSituationId", type: "initial_situation", label: "Initial situation" },
+};
+
+function formatDisplayDate(iso) {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return String(iso || "");
+  const [, y, m, d] = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/) || [];
+  return y ? `${m}-${d}-${y}` : iso;
+}
+
+function buildPdfBuffer(draw) {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ margin: 50, size: "LETTER" });
+    const chunks = [];
+    doc.on("data", (c) => chunks.push(c));
+    doc.on("end", () => resolve(Buffer.concat(chunks)));
+    doc.on("error", reject);
+    try {
+      draw(doc);
+      doc.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+/**
+ * Simple bordered table for PDFKit.
+ * columns: [{ header, width, align? }]
+ * rows: array of string arrays matching column count
+ */
+function drawPdfTable(doc, columns, rows, opts = {}) {
+  const startX = opts.x ?? doc.page.margins.left;
+  const rowHeight = opts.rowHeight ?? 20;
+  const fontSize = opts.fontSize ?? 10;
+  const pageBottom = doc.page.height - doc.page.margins.bottom;
+  const tableWidth = columns.reduce((sum, c) => sum + c.width, 0);
+
+  const ensureSpace = (needed) => {
+    if (doc.y + needed > pageBottom) {
+      doc.addPage();
+    }
+  };
+
+  const drawRow = (cells, { header = false } = {}) => {
+    ensureSpace(rowHeight + 2);
+    const y = doc.y;
+    let x = startX;
+    if (header) {
+      doc.save();
+      doc.rect(startX, y, tableWidth, rowHeight).fill("#F0F0F0");
+      doc.restore();
+    }
+    doc.rect(startX, y, tableWidth, rowHeight).stroke("#999999");
+    x = startX;
+    for (let i = 0; i < columns.length; i++) {
+      const col = columns[i];
+      if (i > 0) {
+        doc
+          .moveTo(x, y)
+          .lineTo(x, y + rowHeight)
+          .stroke("#999999");
+      }
+      const text = cells[i] == null ? "" : String(cells[i]);
+      doc
+        .fillColor("#000000")
+        .font(header ? "Helvetica-Bold" : "Helvetica")
+        .fontSize(fontSize)
+        .text(text, x + 6, y + 5, {
+          width: col.width - 12,
+          align: col.align || "left",
+          lineBreak: false,
+          height: rowHeight - 6,
+        });
+      x += col.width;
+    }
+    doc.x = startX;
+    doc.y = y + rowHeight;
+  };
+
+  drawRow(
+    columns.map((c) => c.header),
+    { header: true }
+  );
+  if (!rows.length) {
+    drawRow(columns.map((_, i) => (i === 0 ? "(none)" : "")));
+  } else {
+    for (const row of rows) {
+      drawRow(row);
+    }
+  }
+  doc.x = startX;
+  doc.font("Helvetica").fontSize(fontSize);
+}
 
 /** Every calendar day from fromStr to toStr inclusive (YYYY-MM-DD). */
 function eachDateInRange(fromStr, toStr) {
@@ -375,6 +475,186 @@ exports.serviceCountsTimeseries = async (req, res) => {
     });
 
     return res.send({ labels, datasets });
+  } catch (err) {
+    return res.status(500).send({ message: err.message });
+  }
+};
+
+/**
+ * GET /stats/organization-report-pdf
+ * Query: fromDate, toDate (YYYY-MM-DD)
+ * PDF: people helped total + Race / Ethnicity / Gender / Initial situation tables,
+ * then requested/provided totals per service.
+ * “Helped” = distinct clients with a providedDate in range.
+ */
+exports.organizationReportPdf = async (req, res) => {
+  try {
+    const fromDate = req.query.fromDate?.trim();
+    const toDate = req.query.toDate?.trim();
+    if (!fromDate || !toDate) {
+      return res.status(400).send({ message: "fromDate and toDate are required (YYYY-MM-DD)." });
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+      return res.status(400).send({ message: "fromDate and toDate must be YYYY-MM-DD." });
+    }
+    if (fromDate > toDate) {
+      return res.status(400).send({ message: "fromDate must be on or before toDate." });
+    }
+
+    const scope = getClientTenantScope(req);
+    let orgClause = "";
+    const replacements = { fromDate, toDate };
+    if (scope.mode === "scoped") {
+      orgClause = " AND loc.organizationId = :orgId ";
+      replacements.orgId = scope.organizationId;
+    }
+
+    let organizationName = "All organizations";
+    if (scope.mode === "scoped") {
+      const org = await Organization.findByPk(scope.organizationId, { attributes: ["id", "name"] });
+      organizationName = org?.name || `Organization #${scope.organizationId}`;
+    } else if (scope.mode === "none") {
+      organizationName = "No organization";
+    }
+
+    let peopleHelpedTotal = 0;
+    /** @type {{ key: string, label: string, rows: { label: string, count: number }[] }[]} */
+    const demographicSections = Object.entries(DEMOGRAPHIC_FIELDS).map(([key, meta]) => ({
+      key,
+      label: meta.label,
+      rows: [],
+    }));
+    let services = [];
+
+    if (scope.mode !== "none") {
+      const helpedBaseFrom = `
+        FROM clients cl
+        INNER JOIN locations loc ON loc.id = cl.intakeLocationId
+        INNER JOIN clientservices cs ON cs.clientId = cl.id
+        WHERE cs.providedDate IS NOT NULL
+          AND cs.providedDate BETWEEN :fromDate AND :toDate
+          ${orgClause}
+      `;
+
+      const helpedTotalRows = await sequelize.query(
+        `SELECT COUNT(DISTINCT cl.id) AS cnt ${helpedBaseFrom}`,
+        { replacements, type: QueryTypes.SELECT }
+      );
+      peopleHelpedTotal = Number(helpedTotalRows[0]?.cnt ?? helpedTotalRows[0]?.CNT) || 0;
+
+      for (const section of demographicSections) {
+        const meta = DEMOGRAPHIC_FIELDS[section.key];
+        const helpedDemoRows = await sequelize.query(
+          `
+          SELECT COALESCE(NULLIF(TRIM(lk.value), ''), 'Unknown') AS demoLabel, COUNT(DISTINCT cl.id) AS cnt
+          FROM clients cl
+          INNER JOIN locations loc ON loc.id = cl.intakeLocationId
+          INNER JOIN clientservices cs ON cs.clientId = cl.id
+          LEFT JOIN lookups lk ON lk.id = ${meta.column}
+          WHERE cs.providedDate IS NOT NULL
+            AND cs.providedDate BETWEEN :fromDate AND :toDate
+            ${orgClause}
+          GROUP BY COALESCE(NULLIF(TRIM(lk.value), ''), 'Unknown')
+          ORDER BY cnt DESC, demoLabel ASC
+          `,
+          { replacements, type: QueryTypes.SELECT }
+        );
+        section.rows = helpedDemoRows.map((r) => ({
+          label: String(r.demoLabel ?? r.demolabel ?? "Unknown"),
+          count: Number(r.cnt ?? r.CNT) || 0,
+        }));
+      }
+
+      const serviceRows = await sequelize.query(
+        `
+        SELECT
+          COALESCE(NULLIF(TRIM(lk.value), ''), CONCAT('Service ', cs.serviceProvidedId)) AS serviceLabel,
+          SUM(CASE WHEN cs.requestedDate IS NOT NULL AND cs.requestedDate BETWEEN :fromDate AND :toDate THEN 1 ELSE 0 END) AS requestedCnt,
+          SUM(CASE WHEN cs.providedDate IS NOT NULL AND cs.providedDate BETWEEN :fromDate AND :toDate THEN 1 ELSE 0 END) AS providedCnt
+        FROM clientservices cs
+        INNER JOIN clients cl ON cl.id = cs.clientId
+        INNER JOIN locations loc ON loc.id = cl.intakeLocationId
+        LEFT JOIN lookups lk ON lk.id = cs.serviceProvidedId AND lk.type = 'service_provided'
+        WHERE cs.serviceProvidedId IS NOT NULL
+          ${orgClause}
+          AND (
+            (cs.requestedDate IS NOT NULL AND cs.requestedDate BETWEEN :fromDate AND :toDate)
+            OR (cs.providedDate IS NOT NULL AND cs.providedDate BETWEEN :fromDate AND :toDate)
+          )
+        GROUP BY cs.serviceProvidedId, COALESCE(NULLIF(TRIM(lk.value), ''), CONCAT('Service ', cs.serviceProvidedId))
+        ORDER BY serviceLabel ASC
+        `,
+        { replacements, type: QueryTypes.SELECT }
+      );
+      services = serviceRows.map((r) => ({
+        label: String(r.serviceLabel ?? r.servicelabel ?? "Service"),
+        requested: Number(r.requestedCnt ?? r.requestedcnt) || 0,
+        provided: Number(r.providedCnt ?? r.providedcnt) || 0,
+      }));
+    }
+
+    const pdf = await buildPdfBuffer((doc) => {
+      doc.fontSize(18).text("Organization statistics report", { align: "center" });
+      doc.moveDown(0.5);
+      doc.fontSize(12).text(organizationName, { align: "center" });
+      doc
+        .fontSize(10)
+        .fillColor("#444")
+        .text(`Date range: ${formatDisplayDate(fromDate)} – ${formatDisplayDate(toDate)}`, {
+          align: "center",
+        });
+      doc.fillColor("#000");
+      doc.moveDown(1.2);
+
+      const left = doc.page.margins.left;
+      const section = (title) => {
+        doc.x = left;
+        doc.fontSize(13).font("Helvetica-Bold").text(title, { underline: true, align: "left" });
+        doc.moveDown(0.4);
+        doc.x = left;
+        doc.font("Helvetica").fontSize(10);
+      };
+
+      section("People helped");
+      doc.text(`Total people helped: ${peopleHelpedTotal}`);
+      doc.moveDown(0.6);
+
+      for (const demo of demographicSections) {
+        section(demo.label);
+        drawPdfTable(
+          doc,
+          [
+            { header: demo.label, width: 320, align: "left" },
+            { header: "Count", width: 100, align: "right" },
+          ],
+          demo.rows.map((r) => [r.label, String(r.count)])
+        );
+        doc.moveDown(0.7);
+      }
+
+      section("Services — requested and provided");
+      drawPdfTable(
+        doc,
+        [
+          { header: "Service", width: 280, align: "left" },
+          { header: "Requested", width: 90, align: "right" },
+          { header: "Provided", width: 90, align: "right" },
+        ],
+        services.map((s) => [s.label, String(s.requested), String(s.provided)])
+      );
+
+      doc.moveDown(1.5);
+      doc.fontSize(8).fillColor("#666").text(`Generated ${new Date().toISOString()}`, { align: "center" });
+    });
+
+    const safeName = String(organizationName)
+      .replace(/[^\w\-]+/g, "_")
+      .replace(/_+/g, "_")
+      .slice(0, 40);
+    const filename = `stats_${safeName}_${fromDate}_to_${toDate}.pdf`;
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    return res.send(pdf);
   } catch (err) {
     return res.status(500).send({ message: err.message });
   }
