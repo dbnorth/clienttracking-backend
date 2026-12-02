@@ -492,6 +492,7 @@ exports.serviceCountsTimeseries = async (req, res) => {
  * PDF: people helped total + Race / Ethnicity / Gender / Initial situation tables,
  * Housing location / Housing type for people served in period,
  * referral sources (clients with dateOfFirstContact in range by referral type),
+ * referral agencies (people served in period by referring organization),
  * then requested/provided totals per service.
  * “Helped” / “served” = distinct clients with a providedDate in range.
  */
@@ -539,6 +540,8 @@ exports.organizationReportPdf = async (req, res) => {
     }));
     /** @type {{ label: string, count: number }[]} */
     let referralSourceRows = [];
+    /** @type {{ label: string, count: number }[]} */
+    let referralAgencyRows = [];
     let services = [];
 
     if (scope.mode !== "none") {
@@ -602,6 +605,26 @@ exports.organizationReportPdf = async (req, res) => {
       );
       referralSourceRows = referralRows.map((r) => ({
         label: String(r.sourceLabel ?? r.sourcelabel ?? "Unknown"),
+        count: Number(r.cnt ?? r.CNT) || 0,
+      }));
+
+      const agencyRows = await sequelize.query(
+        `
+        SELECT COALESCE(NULLIF(TRIM(ro.name), ''), 'Unknown') AS agencyLabel, COUNT(DISTINCT cl.id) AS cnt
+        FROM clients cl
+        INNER JOIN locations loc ON loc.id = cl.intakeLocationId
+        INNER JOIN clientservices cs ON cs.clientId = cl.id
+        LEFT JOIN referring_organizations ro ON ro.id = cl.organizationId
+        WHERE cs.providedDate IS NOT NULL
+          AND cs.providedDate BETWEEN :fromDate AND :toDate
+          ${orgClause}
+        GROUP BY COALESCE(NULLIF(TRIM(ro.name), ''), 'Unknown')
+        ORDER BY cnt DESC, agencyLabel ASC
+        `,
+        { replacements, type: QueryTypes.SELECT }
+      );
+      referralAgencyRows = agencyRows.map((r) => ({
+        label: String(r.agencyLabel ?? r.agencylabel ?? "Unknown"),
         count: Number(r.cnt ?? r.CNT) || 0,
       }));
 
@@ -695,6 +718,19 @@ exports.organizationReportPdf = async (req, res) => {
           { header: "Count", width: 100, align: "right" },
         ],
         referralSourceRows.map((r) => [r.label, String(r.count)])
+      );
+      doc.moveDown(0.7);
+
+      section("Referral agencies");
+      doc.text("People served in this period (service provided), by referring agency.");
+      doc.moveDown(0.3);
+      drawPdfTable(
+        doc,
+        [
+          { header: "Referral agency", width: 320, align: "left" },
+          { header: "Count", width: 100, align: "right" },
+        ],
+        referralAgencyRows.map((r) => [r.label, String(r.count)])
       );
       doc.moveDown(0.7);
 
