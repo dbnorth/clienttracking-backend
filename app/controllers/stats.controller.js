@@ -15,6 +15,12 @@ const DEMOGRAPHIC_FIELDS = {
   initial_situation: { column: "cl.initialSituationId", type: "initial_situation", label: "Initial situation" },
 };
 
+/** Housing breakdowns for people helped (same population as demographic tables). */
+const HOUSING_FIELDS = {
+  housing_location: { column: "cl.housingLocationId", label: "Housing location" },
+  housing_type: { column: "cl.housingTypeId", label: "Housing type" },
+};
+
 function formatDisplayDate(iso) {
   if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return String(iso || "");
   const [, y, m, d] = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/) || [];
@@ -484,8 +490,10 @@ exports.serviceCountsTimeseries = async (req, res) => {
  * GET /stats/organization-report-pdf
  * Query: fromDate, toDate (YYYY-MM-DD)
  * PDF: people helped total + Race / Ethnicity / Gender / Initial situation tables,
+ * Housing location / Housing type for people served in period,
+ * referral sources (clients with dateOfFirstContact in range by referral type),
  * then requested/provided totals per service.
- * “Helped” = distinct clients with a providedDate in range.
+ * “Helped” / “served” = distinct clients with a providedDate in range.
  */
 exports.organizationReportPdf = async (req, res) => {
   try {
@@ -524,6 +532,13 @@ exports.organizationReportPdf = async (req, res) => {
       label: meta.label,
       rows: [],
     }));
+    const housingSections = Object.entries(HOUSING_FIELDS).map(([key, meta]) => ({
+      key,
+      label: meta.label,
+      rows: [],
+    }));
+    /** @type {{ label: string, count: number }[]} */
+    let referralSourceRows = [];
     let services = [];
 
     if (scope.mode !== "none") {
@@ -542,15 +557,14 @@ exports.organizationReportPdf = async (req, res) => {
       );
       peopleHelpedTotal = Number(helpedTotalRows[0]?.cnt ?? helpedTotalRows[0]?.CNT) || 0;
 
-      for (const section of demographicSections) {
-        const meta = DEMOGRAPHIC_FIELDS[section.key];
-        const helpedDemoRows = await sequelize.query(
+      const loadHelpedBreakdown = async (columnExpr) => {
+        const rows = await sequelize.query(
           `
           SELECT COALESCE(NULLIF(TRIM(lk.value), ''), 'Unknown') AS demoLabel, COUNT(DISTINCT cl.id) AS cnt
           FROM clients cl
           INNER JOIN locations loc ON loc.id = cl.intakeLocationId
           INNER JOIN clientservices cs ON cs.clientId = cl.id
-          LEFT JOIN lookups lk ON lk.id = ${meta.column}
+          LEFT JOIN lookups lk ON lk.id = ${columnExpr}
           WHERE cs.providedDate IS NOT NULL
             AND cs.providedDate BETWEEN :fromDate AND :toDate
             ${orgClause}
@@ -559,11 +573,37 @@ exports.organizationReportPdf = async (req, res) => {
           `,
           { replacements, type: QueryTypes.SELECT }
         );
-        section.rows = helpedDemoRows.map((r) => ({
+        return rows.map((r) => ({
           label: String(r.demoLabel ?? r.demolabel ?? "Unknown"),
           count: Number(r.cnt ?? r.CNT) || 0,
         }));
+      };
+
+      for (const section of demographicSections) {
+        section.rows = await loadHelpedBreakdown(DEMOGRAPHIC_FIELDS[section.key].column);
       }
+      for (const section of housingSections) {
+        section.rows = await loadHelpedBreakdown(HOUSING_FIELDS[section.key].column);
+      }
+
+      const referralRows = await sequelize.query(
+        `
+        SELECT COALESCE(NULLIF(TRIM(lk.value), ''), 'Unknown') AS sourceLabel, COUNT(DISTINCT cl.id) AS cnt
+        FROM clients cl
+        INNER JOIN locations loc ON loc.id = cl.intakeLocationId
+        LEFT JOIN lookups lk ON lk.id = cl.referralTypeId
+        WHERE cl.dateOfFirstContact IS NOT NULL
+          AND cl.dateOfFirstContact BETWEEN :fromDate AND :toDate
+          ${orgClause}
+        GROUP BY COALESCE(NULLIF(TRIM(lk.value), ''), 'Unknown')
+        ORDER BY cnt DESC, sourceLabel ASC
+        `,
+        { replacements, type: QueryTypes.SELECT }
+      );
+      referralSourceRows = referralRows.map((r) => ({
+        label: String(r.sourceLabel ?? r.sourcelabel ?? "Unknown"),
+        count: Number(r.cnt ?? r.CNT) || 0,
+      }));
 
       const serviceRows = await sequelize.query(
         `
@@ -631,6 +671,32 @@ exports.organizationReportPdf = async (req, res) => {
         );
         doc.moveDown(0.7);
       }
+
+      for (const housing of housingSections) {
+        section(housing.label);
+        drawPdfTable(
+          doc,
+          [
+            { header: housing.label, width: 320, align: "left" },
+            { header: "Count", width: 100, align: "right" },
+          ],
+          housing.rows.map((r) => [r.label, String(r.count)])
+        );
+        doc.moveDown(0.7);
+      }
+
+      section("Referral sources");
+      doc.text("Clients whose date of first contact falls in this period, by referral type.");
+      doc.moveDown(0.3);
+      drawPdfTable(
+        doc,
+        [
+          { header: "Referral source", width: 320, align: "left" },
+          { header: "Count", width: 100, align: "right" },
+        ],
+        referralSourceRows.map((r) => [r.label, String(r.count)])
+      );
+      doc.moveDown(0.7);
 
       section("Services — requested and provided");
       drawPdfTable(
